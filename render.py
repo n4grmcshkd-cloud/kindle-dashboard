@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Rendert ein 758x1024-Graustufenbild (Kindle Paperwhite 1) mit Wetter,
-Tagesverlauf, Vorschau, Mondphase und Zitat des Tages.
+Tagesverlauf, Vorschau, Mondphase und den naechsten Schulferien.
 
 Aufruf:
     python render.py --out site          # echte Daten von Open-Meteo
@@ -105,6 +105,95 @@ def pick_quote(day_ordinal):
     with open(path, encoding="utf-8") as f:
         quotes = json.load(f)
     return quotes[day_ordinal % len(quotes)]
+
+
+BW_FALLBACK_HOLIDAYS = [
+    ("2026-12-23", "2027-01-09", "Weihnachtsferien"),
+    ("2027-03-30", "2027-04-03", "Osterferien"),
+    ("2027-05-18", "2027-05-29", "Pfingstferien"),
+    ("2027-07-29", "2027-09-11", "Sommerferien"),
+    ("2027-11-02", "2027-11-06", "Herbstferien"),
+    ("2027-12-23", "2028-01-08", "Weihnachtsferien"),
+    ("2028-04-18", "2028-04-22", "Osterferien"),
+    ("2028-06-06", "2028-06-17", "Pfingstferien"),
+    ("2028-07-27", "2028-09-09", "Sommerferien"),
+    ("2028-10-30", "2028-11-03", "Herbstferien"),
+]
+
+
+def _fetch_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "kindle-dashboard"})
+    with urllib.request.urlopen(req, timeout=20) as response:
+        return json.load(response)
+
+
+def next_bw_holidays(today):
+    valid_from = today.isoformat()
+    valid_to = (today + timedelta(days=400)).isoformat()
+    periods = []
+
+    try:
+        url = (
+            "https://openholidaysapi.org/SchoolHolidays?"
+            + urllib.parse.urlencode({
+                "countryIsoCode": "DE",
+                "subdivisionCode": "DE-BW",
+                "validFrom": valid_from,
+                "validTo": valid_to,
+            })
+        )
+        payload = _fetch_json(url)
+        for item in payload:
+            start = date.fromisoformat(item["startDate"])
+            end = date.fromisoformat(item["endDate"])
+            names = item.get("name", [])
+            name = next((n["text"] for n in names if n.get("language") == "DE"), "")
+            if start > today and "ferien" in name.lower():
+                periods.append((start, end, name))
+    except Exception:
+        pass
+
+    if not periods:
+        for start_text, end_text, name in BW_FALLBACK_HOLIDAYS:
+            start = date.fromisoformat(start_text)
+            end = date.fromisoformat(end_text)
+            if start > today:
+                periods.append((start, end, name))
+
+    if not periods:
+        return None
+
+    start, end, name = min(periods, key=lambda p: p[0])
+
+    public_holidays = set()
+    try:
+        url = (
+            "https://openholidaysapi.org/PublicHolidays?"
+            + urllib.parse.urlencode({
+                "countryIsoCode": "DE",
+                "subdivisionCode": "DE-BW",
+                "validFrom": today.isoformat(),
+                "validTo": start.isoformat(),
+            })
+        )
+        payload = _fetch_json(url)
+        public_holidays = {
+            date.fromisoformat(item["startDate"])
+            for item in payload
+            if item.get("startDate")
+        }
+    except Exception:
+        pass
+
+    calendar_days = (start - today).days
+    school_days = 0
+    day = today + timedelta(days=1)
+    while day < start:
+        if day.weekday() < 5 and day not in public_holidays:
+            school_days += 1
+        day += timedelta(days=1)
+
+    return start, end, name, calendar_days, school_days
 
 
 def moon_phase(dt):
@@ -436,20 +525,32 @@ def render(data, quote, waste=None, today_override=None):
         if i:
             d.line([x0, top + 6, x0, bot - 6], fill=150, width=2)
 
-    # --- Zitat --------------------------------------------------------------
+    # --- Schulferien --------------------------------------------------------
     d.line([36, 878, W - 36, 878], fill=0, width=2)
-    size = 24
-    qf = serif(size)
-    lines = wrap(d, "„" + quote["text"] + "“", qf, W - 90)
-    while len(lines) > 2 and size > 17:
-        size -= 1
-        qf = serif(size)
-        lines = wrap(d, "„" + quote["text"] + "“", qf, W - 90)
-    y = 890
-    for ln in lines:
-        d.text((W / 2, y), ln, font=qf, fill=0, anchor="ma")
-        y += size + 6
-    d.text((W / 2, y + 2), "— " + quote["author"], font=sans(18), fill=60, anchor="ma")
+    d.text((36, 890), "Nächste Schulferien", font=bold(22), fill=0, anchor="la")
+    d.text((W - 36, 894), "Baden-Württemberg", font=sans(18), fill=60, anchor="ra")
+
+    holidays = next_bw_holidays(today_d)
+    if holidays:
+        start, end, name, calendar_days, school_days = holidays
+        d.text((36, 928), name, font=bold(26), fill=0, anchor="la")
+        d.text((W - 36, 928),
+               f"{start.day}.{start.month:02d}. – {end.day}.{end.month:02d}.{end.year}",
+               font=bold(22), fill=0, anchor="ra")
+
+        left_x = 216
+        right_x = 542
+        d.line([W / 2, 958, W / 2, 1002], fill=150, width=2)
+        d.text((left_x, 954), str(calendar_days), font=bold(34), fill=0, anchor="ma")
+        d.text((left_x, 990),
+               "Kalendertag" if calendar_days == 1 else "Kalendertage",
+               font=sans(18), fill=60, anchor="ma")
+        d.text((right_x, 954), str(school_days), font=bold(34), fill=0, anchor="ma")
+        d.text((right_x, 990),
+               "Schultag" if school_days == 1 else "Schultage",
+               font=sans(18), fill=60, anchor="ma")
+    else:
+        d.text((W / 2, 954), "Keine Ferientermine verfügbar", font=sans(22), fill=60, anchor="ma")
 
     stamp = datetime.now(TZ).strftime("%d.%m. %H:%M")
     d.text((W / 2, H - 6), f"Stand {stamp}  ·  Wetter: Open-Meteo", font=sans(14), fill=110, anchor="ms")
