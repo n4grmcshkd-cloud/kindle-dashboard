@@ -2,8 +2,10 @@ name: Dashboard
 
 on:
   schedule:
-    # 03:30 UTC = 04:30 Winterzeit / 05:30 Sommerzeit. GitHub kann ein paar Minuten spaeter starten.
-    - cron: "30 3 * * *"
+    # GitHub startet geplante Laeufe nur nach bestem Bemuehen und manchmal verspaetet.
+    # Deshalb mehrere Zeitpunkte mit krummen Minuten (UTC; lokal +1 Std. im Winter, +2 im Sommer).
+    - cron: "17 4,10,16 * * *"
+    - cron: "47 5,11,17 * * *"
   workflow_dispatch:
 
 permissions:

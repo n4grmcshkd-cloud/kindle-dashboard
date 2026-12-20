@@ -320,7 +320,8 @@ def render(data, quote):
     now_h = int(cur["time"][11:13]) + int(cur["time"][14:16]) / 60.0
     nx = px(min(now_h, 23))
     dashed_vline(d, nx, cy0 - 14, cy1)
-    d.text((nx, cy0 - 16), "jetzt", font=sans(18), fill=0, anchor="ms")
+    d.text((max(60, min(W - 60, nx)), cy0 - 16), "Stand " + cur["time"][11:16],
+           font=sans(18), fill=0, anchor="ms")
     for h in (0, 6, 12, 18):
         d.text((px(h), cy1 + 8), f"{h:02d}", font=sans(18), fill=60, anchor="ma")
     d.text((px(23), cy1 + 8), "24", font=sans(18), fill=60, anchor="ma")
