@@ -7,6 +7,8 @@ Aufruf:
     python render.py --demo --out demo   # Testdaten, kein Netzwerk noetig
 """
 import argparse
+import csv
+import io
 import json
 import math
 import os
@@ -14,7 +16,7 @@ import re
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageDraw, ImageFont
@@ -26,6 +28,9 @@ LON = float(os.environ.get("DASH_LON", "9.7914"))
 TZ = ZoneInfo("Europe/Berlin")
 ROTATE = int(os.environ.get("DASH_ROTATE", "0"))
 
+BASE = os.path.dirname(os.path.abspath(__file__))
+WD_SHORT = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+WASTE_ORDER = ["Restmüll", "Bio", "Gelber Sack", "Blaue Tonne"]
 WEEKDAYS = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
 MONTHS = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August",
           "September", "Oktober", "November", "Dezember"]
@@ -69,8 +74,10 @@ def fetch_weather():
     raise RuntimeError(f"Open-Meteo nicht erreichbar: {last}")
 
 
-def demo_weather():
+def demo_weather(today_override=None):
     now = datetime.now(TZ).replace(minute=0, second=0, microsecond=0)
+    if today_override:
+        now = now.replace(year=today_override.year, month=today_override.month, day=today_override.day)
     today = now.date()
     hours, temps, pops = [], [], []
     for h in range(24 * 4):
@@ -122,6 +129,60 @@ def moon_phase(dt):
     else:
         name = "Abnehmende Sichel"
     return name, illum
+
+
+def waste_key(name):
+    n = name.lower()
+    if "rest" in n:
+        return "Restmüll"
+    if "bio" in n:
+        return "Bio"
+    if "gelb" in n:
+        return "Gelber Sack"
+    if "blau" in n or "papier" in n:
+        return "Blaue Tonne"
+    return None
+
+
+def load_waste():
+    """Liest alle CSV-Dateien aus data/ (Spalten: Wochentag;Datum;Abfallart)."""
+    result = {k: [] for k in WASTE_ORDER}
+    # CSV-Dateien aus dem Ordner data/ und notfalls direkt aus dem Hauptordner
+    paths = []
+    for folder in (os.path.join(BASE, "data"), BASE):
+        if os.path.isdir(folder):
+            for name in sorted(os.listdir(folder)):
+                if name.lower().endswith(".csv"):
+                    paths.append(os.path.join(folder, name))
+    for path in paths:
+        raw = open(path, "rb").read()
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("cp1252")
+        for row in csv.reader(io.StringIO(text), delimiter=";"):
+            if len(row) < 3:
+                continue
+            key = waste_key(row[2])
+            try:
+                d = datetime.strptime(row[1].strip(), "%d.%m.%Y").date()
+            except ValueError:
+                continue
+            if key:
+                result[key].append(d)
+    return {k: sorted(set(v)) for k, v in result.items()}
+
+
+def next_pickups(waste, today):
+    """Pro Tonne: (naechster Termin oder None, unsicher?). Unsicher = es gibt keine
+    aelteren Daten, der Kalender des laufenden Jahres fehlt vermutlich."""
+    out = {}
+    for key in WASTE_ORDER:
+        dates = waste.get(key, [])
+        upcoming = [d for d in dates if d >= today]
+        has_past = any(d < today for d in dates)
+        out[key] = (upcoming[0] if upcoming else None, bool(upcoming) and not has_past)
+    return out
 
 
 # --------------------------------------------------------------- Zeichnen ---
@@ -251,7 +312,7 @@ def hhmm(iso):
 
 
 # ------------------------------------------------------------------ Bild ---
-def render(data, quote):
+def render(data, quote, waste=None, today_override=None):
     img = Image.new("L", (W, H), 255)
     d = ImageDraw.Draw(img)
 
@@ -263,30 +324,30 @@ def render(data, quote):
     night = cur.get("is_day", 1) == 0
 
     # --- Kopf ---------------------------------------------------------------
-    d.text((36, 22), WEEKDAYS[today.weekday()], font=bold(58), fill=0, anchor="la")
-    d.text((38, 92), f"{today.day}. {MONTHS[today.month - 1]} {today.year}  ·  KW {kw}",
-           font=sans(26), fill=0, anchor="la")
+    d.text((36, 12), WEEKDAYS[today.weekday()], font=bold(54), fill=0, anchor="la")
+    d.text((38, 78), f"{today.day}. {MONTHS[today.month - 1]} {today.year}  ·  KW {kw}",
+           font=sans(24), fill=0, anchor="la")
     moon_name, illum = moon_phase(datetime.now(TZ))
-    d.text((W - 36, 30), f"Sonne  {hhmm(daily['sunrise'][0])} – {hhmm(daily['sunset'][0])}",
-           font=sans(24), fill=0, anchor="ra")
-    d.text((W - 36, 64), f"{moon_name} ({int(round(illum * 100))} %)", font=sans(22), fill=60, anchor="ra")
-    d.text((W - 36, 96), f"UV max. {daily['uv_index_max'][0]:.0f}", font=sans(22), fill=60, anchor="ra")
-    d.line([36, 138, W - 36, 138], fill=0, width=3)
+    d.text((W - 36, 18), f"Sonne  {hhmm(daily['sunrise'][0])} – {hhmm(daily['sunset'][0])}",
+           font=sans(22), fill=0, anchor="ra")
+    d.text((W - 36, 50), f"{moon_name} ({int(round(illum * 100))} %)", font=sans(20), fill=60, anchor="ra")
+    d.text((W - 36, 80), f"UV max. {daily['uv_index_max'][0]:.0f}", font=sans(20), fill=60, anchor="ra")
+    d.line([36, 116, W - 36, 116], fill=0, width=3)
 
     # --- Aktuell ------------------------------------------------------------
     text, kind = WMO.get(cur["weather_code"], ("", "cloud"))
-    draw_icon(d, kind, 165, 275, 100, night=night)
-    d.text((320, 150), fmt_t(cur["temperature_2m"]), font=bold(150), fill=0, anchor="la")
-    d.text((322, 322), text, font=bold(36), fill=0, anchor="la")
-    d.text((W / 2, 384),
+    draw_icon(d, kind, 150, 210, 70, night=night)
+    d.text((290, 120), fmt_t(cur["temperature_2m"]), font=bold(120), fill=0, anchor="la")
+    d.text((292, 248), text, font=bold(32), fill=0, anchor="la")
+    d.text((W / 2, 296),
            f"{PLACE}   ·   Gefühlt {fmt_t(cur['apparent_temperature'])}   ·   "
            f"Wind {cur['wind_speed_10m']:.0f} km/h   ·   {cur['relative_humidity_2m']:.0f} % Feuchte",
-           font=sans(21), fill=0, anchor="ma")
+           font=sans(20), fill=0, anchor="ma")
 
     # --- Tagesverlauf -------------------------------------------------------
-    d.text((36, 430), "Heute", font=bold(26), fill=0, anchor="la")
-    d.text((W - 36, 434), "Temperatur und Regenwahrscheinlichkeit", font=sans(20), fill=60, anchor="ra")
-    cx0, cx1, cy0, cy1 = 60, W - 50, 500, 610
+    d.text((36, 334), "Heute", font=bold(24), fill=0, anchor="la")
+    d.text((W - 36, 338), "Temperatur und Regenwahrscheinlichkeit", font=sans(18), fill=60, anchor="ra")
+    cx0, cx1, cy0, cy1 = 60, W - 50, 396, 468
     temps = hourly["temperature_2m"][:24]
     pops = hourly["precipitation_probability"][:24]
     tmin, tmax = min(temps), max(temps)
@@ -299,7 +360,6 @@ def render(data, quote):
     def py(t):
         return cy1 - (cy1 - cy0) * (t - lo) / (hi - lo)
 
-    # Regenbalken
     bw = (cx1 - cx0) / 23.0 * 0.7
     for h in range(24):
         p = pops[h] or 0
@@ -308,57 +368,88 @@ def render(data, quote):
             d.rectangle([px(h) - bw / 2, top, px(h) + bw / 2, cy1], fill=205)
     d.line([cx0 - 10, cy1, cx1 + 10, cy1], fill=0, width=2)
     pts = [(px(h), py(t)) for h, t in enumerate(temps)]
-    d.line(pts, fill=0, width=5, joint="curve")
-    # Min/Max beschriften
+    d.line(pts, fill=0, width=4, joint="curve")
     imax, imin = temps.index(tmax), temps.index(tmin)
     for i, above in ((imax, True), (imin, False)):
         x, y = pts[i]
-        d.ellipse([x - 6, y - 6, x + 6, y + 6], fill=0)
-        d.text((x, y - 12 if above else y + 12), fmt_t(temps[i]), font=bold(22), fill=0,
+        d.ellipse([x - 5, y - 5, x + 5, y + 5], fill=0)
+        d.text((x, y - 9 if above else y + 9), fmt_t(temps[i]), font=bold(20), fill=0,
                anchor="ms" if above else "ma")
-    # Jetzt-Marke
     now_h = int(cur["time"][11:13]) + int(cur["time"][14:16]) / 60.0
     nx = px(min(now_h, 23))
-    dashed_vline(d, nx, cy0 - 14, cy1)
-    d.text((max(60, min(W - 60, nx)), cy0 - 16), "Stand " + cur["time"][11:16],
-           font=sans(18), fill=0, anchor="ms")
+    dashed_vline(d, nx, cy0 - 6, cy1)
+    d.text((max(60, min(W - 60, nx)), cy0 - 10), "Stand " + cur["time"][11:16],
+           font=sans(16), fill=0, anchor="ms")
     for h in (0, 6, 12, 18):
-        d.text((px(h), cy1 + 8), f"{h:02d}", font=sans(18), fill=60, anchor="ma")
-    d.text((px(23), cy1 + 8), "24", font=sans(18), fill=60, anchor="ma")
+        d.text((px(h), cy1 + 5), f"{h:02d}", font=sans(16), fill=60, anchor="ma")
+    d.text((px(23), cy1 + 5), "24", font=sans(16), fill=60, anchor="ma")
     pmax = max(pops) if pops else 0
-    d.text((36, 646), f"Regenwahrscheinlichkeit heute bis {pmax} %", font=sans(20), fill=60, anchor="la")
+    d.text((36, 496), f"Regenwahrscheinlichkeit heute bis {pmax} %", font=sans(18), fill=60, anchor="la")
 
     # --- Vorschau 3 Tage ----------------------------------------------------
-    d.line([36, 676, W - 36, 676], fill=0, width=2)
+    d.line([36, 526, W - 36, 526], fill=0, width=2)
     colw = (W - 72) / 3.0
     for i in range(3):
         idx = i + 1
         day = datetime.strptime(daily["time"][idx], "%Y-%m-%d")
         x = 36 + colw * i + colw / 2
-        d.text((x, 690), WEEKDAYS[day.weekday()], font=bold(26), fill=0, anchor="ma")
+        d.text((x, 534), WEEKDAYS[day.weekday()], font=bold(22), fill=0, anchor="ma")
         _, k = WMO.get(daily["weather_code"][idx], ("", "cloud"))
-        draw_icon(d, k, x, 766, 44)
-        d.text((x, 816), f"{fmt_t(daily['temperature_2m_min'][idx])}  /  {fmt_t(daily['temperature_2m_max'][idx])}",
-               font=bold(26), fill=0, anchor="ma")
-        d.text((x, 852), f"Regen {daily['precipitation_probability_max'][idx]} %", font=sans(20), fill=60,
+        draw_icon(d, k, x, 596, 34)
+        d.text((x, 640), f"{fmt_t(daily['temperature_2m_min'][idx])}  /  {fmt_t(daily['temperature_2m_max'][idx])}",
+               font=bold(24), fill=0, anchor="ma")
+        d.text((x, 674), f"Regen {daily['precipitation_probability_max'][idx]} %", font=sans(18), fill=60,
                anchor="ma")
         if i:
-            d.line([36 + colw * i, 690, 36 + colw * i, 884], fill=150, width=2)
+            d.line([36 + colw * i, 536, 36 + colw * i, 700], fill=150, width=2)
+
+    # --- Muellabfuhr --------------------------------------------------------
+    d.line([36, 712, W - 36, 712], fill=0, width=2)
+    d.text((36, 720), "Müllabfuhr", font=bold(22), fill=0, anchor="la")
+    today_d = date(today.year, today.month, today.day)
+    picks = next_pickups(waste or {}, today_d)
+    any_uncertain = any(u for _, u in picks.values())
+    if any_uncertain:
+        d.text((W - 36, 724), "* Kalender des laufenden Jahres fehlt, Termin unsicher", font=sans(15),
+               fill=90, anchor="ra")
+    cw = (W - 72) / 4.0
+    for i, key in enumerate(WASTE_ORDER):
+        nxt, uncertain = picks[key]
+        x0 = 36 + cw * i
+        cx = x0 + cw / 2
+        n = (nxt - today_d).days if nxt else None
+        urgent = n is not None and n <= 1
+        top, bot = 752, 862
+        if urgent:
+            d.rectangle([x0 + 4, top, x0 + cw - 4, bot], fill=0)
+        fg = 255 if urgent else 0
+        sub = 255 if urgent else 60
+        d.text((cx, top + 8), key, font=bold(19), fill=fg, anchor="ma")
+        if nxt:
+            star = "*" if uncertain else ""
+            d.text((cx, top + 38), f"{WD_SHORT[nxt.weekday()]} {nxt.day:02d}.{nxt.month:02d}.{star}",
+                   font=bold(25), fill=fg, anchor="ma")
+            when = "HEUTE" if n == 0 else "MORGEN" if n == 1 else f"in {n} Tagen"
+            d.text((cx, top + 78), when, font=bold(20) if urgent else sans(19), fill=sub, anchor="ma")
+        else:
+            d.text((cx, top + 44), "keine Daten", font=sans(18), fill=sub, anchor="ma")
+        if i:
+            d.line([x0, top + 6, x0, bot - 6], fill=150, width=2)
 
     # --- Zitat --------------------------------------------------------------
-    d.line([36, 900, W - 36, 900], fill=0, width=2)
-    size = 25
+    d.line([36, 878, W - 36, 878], fill=0, width=2)
+    size = 24
     qf = serif(size)
     lines = wrap(d, "„" + quote["text"] + "“", qf, W - 90)
     while len(lines) > 2 and size > 17:
         size -= 1
         qf = serif(size)
         lines = wrap(d, "„" + quote["text"] + "“", qf, W - 90)
-    y = 914
+    y = 890
     for ln in lines:
         d.text((W / 2, y), ln, font=qf, fill=0, anchor="ma")
         y += size + 6
-    d.text((W / 2, y + 2), "— " + quote["author"], font=sans(19), fill=60, anchor="ma")
+    d.text((W / 2, y + 2), "— " + quote["author"], font=sans(18), fill=60, anchor="ma")
 
     stamp = datetime.now(TZ).strftime("%d.%m. %H:%M")
     d.text((W / 2, H - 6), f"Stand {stamp}  ·  Wetter: Open-Meteo", font=sans(14), fill=110, anchor="ms")
@@ -377,11 +468,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="site")
     ap.add_argument("--demo", action="store_true")
+    ap.add_argument("--today", help="Nur mit --demo: Datum fuer den Test (JJJJ-MM-TT)")
     args = ap.parse_args()
 
-    data = demo_weather() if args.demo else fetch_weather()
+    override = datetime.strptime(args.today, "%Y-%m-%d").date() if args.today else None
+    data = demo_weather(override) if args.demo else fetch_weather()
     today = datetime.strptime(data["daily"]["time"][0], "%Y-%m-%d")
-    img = render(data, pick_quote(today.toordinal()))
+    img = render(data, pick_quote(today.toordinal()), load_waste())
 
     sub = safe_path(os.environ.get("DASH_PATH", ""))
     folder = os.path.join(args.out, sub)
